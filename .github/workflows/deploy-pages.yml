@@ -29,6 +29,8 @@ jobs:
         run: npm ci
       - name: Build
         run: npm run build
+        env:
+          VITE_SYNC_URL: ${{ vars.VITE_SYNC_URL || 'https://106.54.229.16/idea-sync' }}
       - name: Configure Pages
         uses: actions/configure-pages@v5
       - name: Upload site

@@ -1,5 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
-import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronUp, Circle, Clock3, Download, FileText, FolderOpen, History, Leaf, Lightbulb, LoaderCircle, Menu, MessageCircle, MoreHorizontal, PencilLine, Plus, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, X } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { ArrowDownToLine, ArrowLeft, ArrowRight, ArrowUp, Archive, Check, ChevronDown, ChevronUp, Circle, Clock3, Cloud, Download, FileText, FolderOpen, History, Leaf, Lightbulb, LoaderCircle, Menu, MessageCircle, MoreHorizontal, PencilLine, Plus, Search, Settings2, ShieldCheck, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { archive, archiveDraftIsStale, backup, changeThinkingMode, DATA_KEY, download, editVersion, exportMarkdown, fullTime, loadIdeas, loadSettings, mergeBackup, newIdea, parseBackup, safeFilename, sameDiscussion, saveSettings, timeLabel, uid, userMessage } from './data';
 import { providers, requestAI } from './ai';
 import { Markdown } from './components/Markdown';
@@ -8,10 +8,18 @@ import { Modal } from './components/Modal';
 import { SettingsDialog } from './components/SettingsDialog';
 import { PlanEditor } from './components/PlanEditor';
 import { ConversationMessage } from './components/ConversationMessage';
+import { IdeaSync, recoverSyncReplacement, SYNC_KEY } from './sync';
+import type { SyncView } from './sync';
+import { SYNC_ENDPOINT } from './sync-config';
 import { thinkingModes, thinkingModeLabel } from './thinking-modes';
 import type { AIAction, ConversationMode, Idea, PlanVersion, Settings, ThinkingMode } from './types';
 
-type Dialog = 'settings' | 'backup' | 'rename' | 'delete' | 'archive' | 'edit' | 'snapshot' | 'deleteReply' | null;
+const SyncPanel = lazy(() => import('./components/SyncPanel'));
+type Dialog = 'settings' | 'sync' | 'backup' | 'rename' | 'delete' | 'archive' | 'edit' | 'snapshot' | 'deleteReply' | null;
+function loadInitial() {
+  try { recoverSyncReplacement(localStorage); return loadIdeas(); }
+  catch { return { ...loadIdeas(), error: '同步恢复记录损坏，已暂停写入。请先下载当前内容备份。' }; }
+}
 const conversationModes: { value: ConversationMode; label: string; hint: string }[] = [
   { value: 'silent', label: '静默', hint: '只记录你的想法，AI 暂不回应。' },
   { value: 'concise', label: '简洁', hint: 'AI 通常用 1–3 句给出关键引导，需要时可要求展开。' },
@@ -23,7 +31,7 @@ const starters = [
   { icon: Leaf, label: '还只是一个念头', text: '我有一个还没想清楚的想法：' },
 ];
 export default function App() {
-  const [initial] = useState(loadIdeas);
+  const [initial] = useState(loadInitial);
   const [ideas, setIdeas] = useState<Idea[]>(initial.ideas);
   const ideasRef = useRef(ideas); ideasRef.current = ideas;
   const rawRef = useRef(initial.raw);
@@ -41,6 +49,7 @@ export default function App() {
   const [isMobile, setIsMobile] = useState(() => window.innerWidth <= 680);
   const sidebarRef = useRef<HTMLElement>(null);
   const [dialog, setDialog] = useState<Dialog>(null);
+  const dialogRef = useRef(dialog); dialogRef.current = dialog;
   const [deleteTarget, setDeleteTarget] = useState<{ ideaId: string; messageId: string } | null>(null);
   const [homeInput, setHomeInput] = useState('');
   const [rename, setRename] = useState('');
@@ -50,6 +59,8 @@ export default function App() {
   const [notice, setNotice] = useState('');
   const [busy, setBusy] = useState<{ action: AIAction; ideaId: string } | null>(null);
   const requestRef = useRef<AbortController | null>(null);
+  const syncRef = useRef<IdeaSync | null>(null);
+  const [syncView, setSyncView] = useState<SyncView>({ status: 'disabled', message: '未开启云同步', token: '', lastSyncedAt: '', backups: [] });
   const [retry, setRetry] = useState<{ action: AIAction; ideaId: string } | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
   const homeComposer = useRef<HTMLTextAreaElement>(null);
@@ -72,6 +83,8 @@ export default function App() {
       if (!force && localStorage.getItem(DATA_KEY) !== rawRef.current) {
         blockedRef.current = true; setStorageError('另一个页面修改了数据，已暂停写入。请先备份当前内容，再刷新读取最新数据。'); return false;
       }
+      if (force && !syncRef.current && localStorage.getItem(SYNC_KEY)) { setError('同步设置已被其他页面更改，请先备份并刷新页面。'); return false; }
+      syncRef.current?.markDirty();
       localStorage.setItem(DATA_KEY, raw); rawRef.current = raw;
       ideasRef.current = next; setIdeas(next);
       if (force) { blockedRef.current = false; setStorageError(''); }
@@ -193,14 +206,39 @@ export default function App() {
   }
   useEffect(() => {
     const storage = (event: StorageEvent) => {
-      if ((event.key === DATA_KEY || event.key === null) && event.newValue !== rawRef.current) {
+      if (((event.key === DATA_KEY || event.key === null) && event.newValue !== rawRef.current) || event.key === SYNC_KEY) {
         blockedRef.current = true; setStorageError('另一个页面修改或清除了本地数据，已暂停写入。请先备份当前内容，再刷新页面。');
         requestRef.current?.abort(); requestRef.current = null; setBusy(null);
+        syncRef.current?.dispose(); syncRef.current = null;
       }
     };
     window.addEventListener('storage', storage);
     return () => { window.removeEventListener('storage', storage); requestRef.current?.abort(); };
   }, []);
+  useEffect(() => {
+    const controller = new IdeaSync(localStorage, SYNC_ENDPOINT, {
+      read: () => ideasRef.current,
+      canWrite: () => !blockedRef.current && localStorage.getItem(DATA_KEY) === rawRef.current,
+      canReplace: () => !requestRef.current && (dialogRef.current === null || ['sync', 'settings', 'backup'].includes(dialogRef.current)),
+      replace: next => {
+        rawRef.current = JSON.stringify(next); ideasRef.current = next; setIdeas(next);
+        setActiveId(current => next.some(i => i.id === current) ? current : null);
+        setSelectedVersion(current => next.some(i => i.versions.some(v => v.id === current)) ? current : null);
+        setRetry(null); setError('');
+      },
+      changed: view => setSyncView(view),
+    });
+    syncRef.current = controller;
+    if (controller.connected && SYNC_ENDPOINT && !blockedRef.current) void controller.sync();
+    const online = () => { void controller.sync(); };
+    const visible = () => { if (document.visibilityState === 'visible') void controller.sync(); };
+    window.addEventListener('online', online); window.addEventListener('offline', online);
+    document.addEventListener('visibilitychange', visible);
+    return () => { controller.dispose(); if (syncRef.current === controller) syncRef.current = null; window.removeEventListener('online', online); window.removeEventListener('offline', online); document.removeEventListener('visibilitychange', visible); };
+  }, []);
+  useEffect(() => {
+    if (!busy && (dialog === null || ['sync', 'settings', 'backup'].includes(dialog)) && syncView.message.startsWith('云端已有更新')) void syncRef.current?.sync();
+  }, [busy, dialog, syncView.message]);
   useEffect(() => {
     const resize = () => { const mobile = window.innerWidth <= 680; setIsMobile(mobile); if (!mobile) setMobileNav(false); };
     window.addEventListener('resize', resize); return () => window.removeEventListener('resize', resize);
@@ -247,7 +285,7 @@ export default function App() {
       <div className="search-box"><Search size={15} /><input aria-label="搜索灵感" placeholder="搜索想法、会话或方案" value={query} onChange={e => setQuery(e.target.value)} />{query && <button aria-label="清除搜索" className="icon-button tiny" onClick={() => setQuery('')}><X size={13} /></button>}</div>
       <div className="filters" aria-label="灵感筛选">{(['all', 'discussing', 'archived'] as const).map(f => <button key={f} onClick={() => setFilter(f)} aria-pressed={filter === f} className={filter === f ? 'chosen' : ''}>{f === 'all' ? '全部' : f === 'discussing' ? '讨论中' : '已归档'}</button>)}</div>
       <nav className="idea-list" aria-label="会话列表">{visible.map(i => <button className={`idea-item ${activeId === i.id ? 'selected' : ''}`} key={i.id} onClick={() => select(i.id)}><span className={`idea-icon ${i.versions.length ? 'archived' : ''}`}>{i.versions.length ? <FileText size={16} /> : <MessageCircle size={16} />}</span><span className="idea-item-text"><strong>{i.title}</strong><small>{timeLabel(i.updatedAt)}<span>·</span>{i.versions.length ? `${i.versions.length} 个版本` : i.messages.some(m => m.role !== 'mode-change') ? '讨论中' : '待展开'}</small></span></button>)}{!visible.length && <div className="list-empty">{query ? '没有找到相关灵感' : filter === 'archived' ? '还没有归档的方案' : '灵感从一个念头开始'}</div>}</nav>
-      <div className="sidebar-bottom"><button className="nav-item" onClick={() => { setDialog('backup'); setMobileNav(false); setError(''); }}><Download size={17} />备份与恢复</button><button className="nav-item" onClick={() => { setDialog('settings'); setMobileNav(false); setError(''); }}><Settings2 size={17} />AI 设置<span className={`connection-dot ${ready ? 'ready' : ''}`} /></button><div className="local-label"><ShieldCheck size={13} />数据保存在当前浏览器</div></div>
+      <div className="sidebar-bottom"><button className="nav-item" onClick={() => { setDialog('sync'); setMobileNav(false); setError(''); }}><Cloud size={17} />云端同步</button><button className="nav-item" onClick={() => { setDialog('backup'); setMobileNav(false); setError(''); }}><Download size={17} />备份与恢复</button><button className="nav-item" onClick={() => { setDialog('settings'); setMobileNav(false); setError(''); }}><Settings2 size={17} />AI 设置<span className={`connection-dot ${ready ? 'ready' : ''}`} /></button><div className="local-label"><ShieldCheck size={13} />{syncView.token && SYNC_ENDPOINT ? syncView.message : '数据保存在当前浏览器'}</div></div>
     </aside>
     <main className="main-area" inert={isMobile && mobileNav}>
       <div className="sticky-workspace-header">
@@ -324,6 +362,7 @@ export default function App() {
     {notice && <div className="toast" role="status"><Check size={17} />{notice}</div>}
     <input ref={fileInput} type="file" accept=".json,application/json" hidden onChange={e => void importFile(e.target.files?.[0])} />
     {dialog === 'settings' && <SettingsDialog settings={settings} onClose={closeDialog} onSave={s => { try { saveSettings(s); setSettings(s); setDialog(null); flash('AI 设置已保存'); } catch { setSettings(s); setDialog(null); setError('设置保留在当前页面，但无法写入浏览器存储。请检查存储权限。'); } }} />}
+    {dialog === 'sync' && <Modal title="云端同步" wide onClose={closeDialog}><Suspense fallback={<p className="muted">正在加载同步设置…</p>}><SyncPanel controller={syncRef.current} view={syncView} /></Suspense></Modal>}
     {dialog === 'backup' && <Modal title="备份与恢复" onClose={closeDialog}><p className="muted">把全部灵感、持续会话、方案版本和草稿打包保存。可手动带到另一个设备或浏览器。</p><div className="backup-card"><div className="backup-icon"><Download size={23} /></div><div><h3>完整 JSON 备份</h3><p>{ideas.length} 条灵感 · {totalVersions} 个方案版本<br />不包含 API 密钥。</p></div><button className="button primary" onClick={downloadBackup}>下载备份</button></div><div className="backup-card"><div className="backup-icon"><Upload size={23} /></div><div><h3>从备份恢复</h3><p>合并导入，已有内容保留。<br />有差异的同名记录保存为副本。</p></div><button className="button secondary" onClick={() => fileInput.current?.click()}>选择文件</button></div>{initial.raw && initial.error && storageError && <div className="recovery-section"><h3>原始数据恢复</h3><p>原始本地数据无法解析，先下载以便恢复。</p><button className="button secondary" onClick={() => download(initial.raw!, '拾念-原始数据.json')}>下载原始数据</button><button className="text-button danger-text" onClick={() => { if (window.confirm('确定清空无法读取的本地数据？请先下载原始数据备份。')) { if (commit([], true)) setDialog(null); } }}>清空并重新开始</button></div>}{(error || storageError) && <p className="error-text" role="alert">{error || storageError}</p>}<div className="privacy-note"><ShieldCheck size={18} /><p>Markdown 导出在每个方案版本中提供。JSON 用于完整恢复；清除网站数据会删除本地记录，建议定期备份。</p></div></Modal>}
     {dialog === 'rename' && active && <Modal title="重命名灵感" onClose={closeDialog}><form onSubmit={e => { e.preventDefault(); if (!rename.trim()) return; if (update(active.id, i => ({ ...i, title: rename.trim(), updatedAt: new Date().toISOString() }))) { setDialog(null); flash('标题已更新'); } }}><label htmlFor="idea-title" className="field-label">灵感标题</label><input id="idea-title" autoFocus required maxLength={120} value={rename} onChange={e => setRename(e.target.value)} /><footer className="modal-actions"><button type="button" className="button secondary" onClick={closeDialog}>取消</button><button type="submit" className="button primary">保存标题</button></footer></form></Modal>}
     {dialog === 'delete' && active && <Modal title="删除这个灵感？" onClose={closeDialog}><p>“{active.title}”的完整会话、草稿及 {active.versions.length} 个版本将从当前浏览器删除。建议先下载备份。</p><footer className="modal-actions"><button className="button secondary" autoFocus onClick={closeDialog}>保留灵感</button><button className="button danger" onClick={() => { if (commit(ideasRef.current.filter(i => i.id !== active.id))) { select(null); flash('灵感已删除'); } }}><Trash2 size={15} />确认删除</button></footer></Modal>}
